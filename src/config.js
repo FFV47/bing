@@ -1,6 +1,8 @@
 import { parseArgs } from "node:util";
 import * as z from "zod";
 
+const BING_DEFAULT_TERM_COUNT = 20;
+
 /**
  * Loads a local `.env` file if present, without overwriting already-set env vars.
  */
@@ -90,19 +92,19 @@ export const ConfigSchema = z
 /** @type {AppConfig} */
 export const defaultConfig = {
   /** Minimum interval between searches in milliseconds */
-  minIntervalMs: 1 * 60 * 1000,
+  minIntervalMs: 2 * 60 * 1000,
 
   /** Maximum interval between searches in milliseconds */
-  maxIntervalMs: 2 * 60 * 1000,
+  maxIntervalMs: 4 * 60 * 1000,
 
   /** Maximum number of searches (0 = unlimited) */
-  maxSearches: 20,
+  maxSearches: BING_DEFAULT_TERM_COUNT,
 
   /** Number of terms to generate when maxSearches is 0 (unlimited) */
-  defaultTermCount: 30,
+  defaultTermCount: BING_DEFAULT_TERM_COUNT,
 
   /** Rolling number of previously generated terms kept to avoid repeats */
-  termHistoryLimit: 150,
+  termHistoryLimit: 7 * BING_DEFAULT_TERM_COUNT,
 
   /** Language requested when generating search terms */
   searchLanguage: "Brazilian Portuguese",
