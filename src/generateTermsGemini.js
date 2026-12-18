@@ -14,7 +14,10 @@ export const SearchTermsSchema = z.array(z.string().trim().min(2).describe("sear
 /** Exit code for configuration errors (EX_CONFIG, sysexits.h) */
 export const EXIT_CONFIG_ERROR = 78;
 
-const FREE_MODELS = [
+/** Maximum time to wait for a single Gemini model response in milliseconds (3 minutes) */
+export const MODEL_RESPONSE_TIMEOUT_MS = 3 * 60 * 1000;
+
+export const FREE_MODELS = [
   "gemini-4-hydrogen",
   "gemini-3.8-flash",
   "gemini-3.6-flash",
@@ -164,6 +167,176 @@ export class MissingApiKeyError extends Error {
 }
 
 /**
+ * Formats a timeout duration in milliseconds for error messages.
+ * @param {number} timeoutMs
+ * @returns {string}
+ */
+function formatTimeoutDuration(timeoutMs) {
+  if (timeoutMs >= 60_000 && timeoutMs % 60_000 === 0) {
+    const minutes = timeoutMs / 60_000;
+    return `${minutes} ${minutes === 1 ? "minute" : "minutes"}`;
+  }
+  if (timeoutMs >= 1000) {
+    const seconds = timeoutMs / 1000;
+    return `${Number.isInteger(seconds) ? seconds : seconds.toFixed(1)}s`;
+  }
+  return `${timeoutMs}ms`;
+}
+
+/**
+ * Thrown when a Gemini model call does not complete within the configured timeout.
+ */
+export class ModelTimeoutError extends Error {
+  /**
+   * @param {string} model
+   * @param {number} timeoutMs
+   */
+  constructor(model, timeoutMs) {
+    super(`Model ${model} timed out after ${formatTimeoutDuration(timeoutMs)}`);
+    this.name = "ModelTimeoutError";
+    this.model = model;
+    this.timeoutMs = timeoutMs;
+  }
+}
+
+/**
+ * @typedef {{
+ *   models: {
+ *     generateContent: (params: import("@google/genai").GenerateContentParameters) => Promise<{ text?: string }>,
+ *   },
+ * }} GeminiClientLike
+ */
+
+/**
+ * Calls `generateContent` for a single model with a hard timeout and abort cancellation.
+ *
+ * @param {GeminiClientLike} ai
+ * @param {string} model
+ * @param {string} prompt
+ * @param {unknown} jsonSchema
+ * @param {number} [timeoutMs]
+ * @returns {Promise<{ text?: string }>}
+ */
+export async function requestModelContent(ai, model, prompt, jsonSchema, timeoutMs = MODEL_RESPONSE_TIMEOUT_MS) {
+  if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+    throw new RangeError(`timeoutMs must be a positive finite number, got: ${timeoutMs}`);
+  }
+
+  const controller = new AbortController();
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+
+    const timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      controller.abort();
+      reject(new ModelTimeoutError(model, timeoutMs));
+    }, timeoutMs);
+
+    const requestPromise = Promise.resolve().then(() =>
+      ai.models.generateContent({
+        model,
+        contents: prompt,
+        config: {
+          responseMimeType: "application/json",
+          responseJsonSchema: jsonSchema,
+          thinkingConfig: {
+            thinkingLevel: ThinkingLevel.HIGH,
+          },
+          abortSignal: controller.signal,
+          httpOptions: {
+            timeout: timeoutMs,
+          },
+        },
+      })
+    );
+
+    requestPromise.then(
+      (response) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        resolve(response);
+      },
+      (error) => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        reject(error instanceof Error ? error : new Error(String(error)));
+      }
+    );
+  });
+}
+
+/**
+ * Tries each model in order until one returns valid, non-duplicate search terms
+ * within the per-model timeout.
+ *
+ * @param {{
+ *   ai: GeminiClientLike,
+ *   models?: readonly string[],
+ *   prompt: string,
+ *   jsonSchema: unknown,
+ *   previousTerms?: string[],
+ *   timeoutMs?: number,
+ *   onRawResponse?: (rawText: string) => Promise<void> | void,
+ * }} params
+ * @returns {Promise<string[] | null>}
+ */
+export async function generateTermsFromModels({
+  ai,
+  models = FREE_MODELS,
+  prompt,
+  jsonSchema,
+  previousTerms = [],
+  timeoutMs = MODEL_RESPONSE_TIMEOUT_MS,
+  onRawResponse,
+}) {
+  for (const model of models) {
+    try {
+      console.log(`Trying model: ${model}...`);
+
+      const response = await requestModelContent(ai, model, prompt, jsonSchema, timeoutMs);
+
+      const responseText = response.text;
+      if (!responseText) {
+        console.error(`No response text received from model ${model}, trying next...`);
+        continue;
+      }
+
+      if (onRawResponse) {
+        await onRawResponse(responseText);
+      }
+
+      const parsed = parseAndFilterTerms(responseText, previousTerms);
+      if (!parsed.ok) {
+        console.error(`Invalid response from model ${model} (${parsed.error}), trying next...`);
+        continue;
+      }
+
+      console.log(`Successfully got ${parsed.terms.length} valid terms from model: ${model}`);
+      return parsed.terms;
+    } catch (error) {
+      if (error instanceof ModelTimeoutError) {
+        console.error(`${error.message}, trying next...`);
+        continue;
+      }
+
+      const errorMessage = error instanceof Error ? error.message : String(error);
+      const jsonError = parseJSON(errorMessage);
+      if (typeof jsonError === "object" && jsonError !== null) {
+        console.error(`Error with model ${model}:`, JSON.stringify(jsonError, null, 2));
+      } else {
+        console.error(`Error with model ${model}:`, errorMessage);
+      }
+    }
+  }
+
+  return null;
+}
+
+/**
  * Safely reads a JSON string array from disk, returning an empty array if missing/invalid.
  * @param {string} filePath
  * @returns {Promise<string[]>}
@@ -181,7 +354,7 @@ async function readTermsFileIfValid(filePath) {
 /**
  * Generates search terms using the Gemini API and saves them to a JSON file.
  *
- * @param {{ mobile?: boolean, cfg?: import("./config.js").AppConfig }} [options]
+ * @param {{ mobile?: boolean, cfg?: import("./config.js").AppConfig, timeoutMs?: number }} [options]
  * @returns {Promise<boolean>} True when terms were generated and written
  * @throws {MissingApiKeyError} When no Gemini API key is configured
  */
@@ -193,6 +366,7 @@ export async function generateTerms(options = {}) {
 
   const mobile = options.mobile ?? isMobileMode();
   const cfg = options.cfg ?? config;
+  const timeoutMs = options.timeoutMs ?? MODEL_RESPONSE_TIMEOUT_MS;
 
   await mkdir(GENERATED_DIR, { recursive: true });
 
@@ -235,52 +409,15 @@ export async function generateTerms(options = {}) {
 
   Return as a JSON array of strings.`;
 
-  /** @type {string[] | null} */
-  let validatedTerms = null;
-
-  for (const model of FREE_MODELS) {
-    try {
-      console.log(`Trying model: ${model}...`);
-
-      const response = await ai.models.generateContent({
-        model,
-        contents: prompt,
-        config: {
-          responseMimeType: "application/json",
-          responseJsonSchema: jsonSchema,
-          thinkingConfig: {
-            thinkingLevel: ThinkingLevel.HIGH,
-          },
-        },
-      });
-
-      const responseText = response.text;
-      if (!responseText) {
-        console.error(`No response text received from model ${model}, trying next...`);
-        continue;
-      }
-
-      await writeFile(rawResponsePath, responseText, "utf-8");
-
-      const parsed = parseAndFilterTerms(responseText, previousTerms);
-      if (!parsed.ok) {
-        console.error(`Invalid response from model ${model} (${parsed.error}), trying next...`);
-        continue;
-      }
-
-      console.log(`Successfully got ${parsed.terms.length} valid terms from model: ${model}`);
-      validatedTerms = parsed.terms;
-      break;
-    } catch (error) {
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      const jsonError = parseJSON(errorMessage);
-      if (typeof jsonError === "object" && jsonError !== null) {
-        console.error(`Error with model ${model}:`, JSON.stringify(jsonError, null, 2));
-      } else {
-        console.error(`Error with model ${model}:`, errorMessage);
-      }
-    }
-  }
+  const validatedTerms = await generateTermsFromModels({
+    ai,
+    models: FREE_MODELS,
+    prompt,
+    jsonSchema,
+    previousTerms,
+    timeoutMs,
+    onRawResponse: (responseText) => writeFile(rawResponsePath, responseText, "utf-8"),
+  });
 
   if (!validatedTerms) {
     console.error("All models failed to generate valid search terms");
